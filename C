@@ -1,0 +1,1210 @@
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+static const std::string WORK = "tests/_abnormal_work";
+static const std::string MENU_ERR = "请输入 0 到 11 之间的整数。";
+static const std::string COUNT_ERR = "请输入 1 到 9999 之间的整数。";
+static const std::string TOTAL_ERR = "请输入 0 到 9999 之间的整数。";
+static const std::string ID_ERR = "请输入 1 到 999999 之间的整数。";
+static const std::string BAD_FIELD = "编号、名称、类别或库存数量不合法。";
+static const std::string OLD_STOCK = "品种 5 | 总量 56 | 已借 24 | 可借 32";
+
+/* ------------------------------ 平台相关的最小文件工具 ------------------------------ */
+
+#ifdef _WIN32
+static int makeDir(const std::string &path) { return _mkdir(path.c_str()); }
+static int changeDir(const std::string &path) { return _chdir(path.c_str()); }
+static bool pathExists(const std::string &path) {
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+static bool isDirectory(const std::string &path) {
+    DWORD attr = GetFileAttributesA(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+static void removeTree(const std::string &path) {
+    std::string pattern = path + "\\*";
+    WIN32_FIND_DATAA data;
+    HANDLE handle = FindFirstFileA(pattern.c_str(), &data);
+    if (handle != INVALID_HANDLE_VALUE) {
+        do {
+            std::string name = data.cFileName;
+            if (name == "." || name == "..") continue;
+            std::string child = path + "\\" + name;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                removeTree(child);
+            else
+                std::remove(child.c_str());
+        } while (FindNextFileA(handle, &data));
+        FindClose(handle);
+    }
+    _rmdir(path.c_str());
+}
+#else
+static int makeDir(const std::string &path) { return mkdir(path.c_str(), 0777); }
+static int changeDir(const std::string &path) { return chdir(path.c_str()); }
+static bool pathExists(const std::string &path) { return access(path.c_str(), F_OK) == 0; }
+static bool isDirectory(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+static void removeTree(const std::string &path) {
+    DIR *dir = opendir(path.c_str());
+    if (dir != NULL) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            std::string name = entry->d_name;
+            if (name == "." || name == "..") continue;
+            std::string child = path + "/" + name;
+            if (isDirectory(child))
+                removeTree(child);
+            else
+                std::remove(child.c_str());
+        }
+        closedir(dir);
+    }
+    rmdir(path.c_str());
+}
+#endif
+
+static void writeFile(const std::string &path, const std::string &data) {
+    std::ofstream out(path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("无法写入文件：" + path);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    if (!out) throw std::runtime_error("写入文件失败：" + path);
+}
+
+static std::string readFile(const std::string &path) {
+    std::ifstream in(path.c_str(), std::ios::in | std::ios::binary);
+    if (!in) return std::string();
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+static void copyFile(const std::string &from, const std::string &to) {
+    writeFile(to, readFile(from));
+}
+
+static std::string tailText(const std::string &text, std::size_t count) {
+    return text.size() <= count ? text : text.substr(text.size() - count);
+}
+
+static std::string repeatText(const std::string &unit, int count) {
+    std::string result;
+    for (int i = 0; i < count; ++i) result += unit;
+    return result;
+}
+
+static std::string failedRow(int rows) {
+    std::ostringstream out;
+    out << "加载失败，已完整读取 " << rows << " 行，原数据保留。";
+    return out.str();
+}
+
+static std::string numberText(int value) {
+    std::ostringstream out;
+    out << value;
+    return out.str();
+}
+
+static std::size_t countOf(const std::string &text, const std::string &piece) {
+    std::size_t count = 0;
+    std::string::size_type pos = 0;
+    while ((pos = text.find(piece, pos)) != std::string::npos) {
+        ++count;
+        pos += piece.size();
+    }
+    return count;
+}
+
+static void requireText(const std::string &out,
+                        std::initializer_list<std::string> parts) {
+    for (std::initializer_list<std::string>::const_iterator it = parts.begin();
+         it != parts.end(); ++it) {
+        if (out.find(*it) == std::string::npos) {
+            throw std::runtime_error("缺少输出 [" + *it + "]\n实际输出末尾：\n"
+                                     + tailText(out, 1800));
+        }
+    }
+}
+
+static void forbidText(const std::string &out,
+                       std::initializer_list<std::string> parts) {
+    for (std::initializer_list<std::string>::const_iterator it = parts.begin();
+         it != parts.end(); ++it) {
+        if (out.find(*it) != std::string::npos) {
+            throw std::runtime_error("不应出现输出 [" + *it + "]\n实际输出末尾：\n"
+                                     + tailText(out, 1800));
+        }
+    }
+}
+
+static void exactly(const std::string &out, const std::string &piece, int expected) {
+    std::size_t actual = countOf(out, piece);
+    if (actual != static_cast<std::size_t>(expected)) {
+        throw std::runtime_error("[" + piece + "] 应出现 " + numberText(expected)
+                                 + " 次，实际 " + numberText(static_cast<int>(actual))
+                                 + " 次\n" + tailText(out, 1800));
+    }
+}
+
+/*
+ * 子进程通过 cmd.exe / sh 的文件重定向运行根目录的被测程序。
+ * 工作目录是 tests/_abnormal_work，因此只使用 ASCII 相对路径，避免 Windows 中文路径
+ * 在命令行上的代码页问题；程序内部仍按 UTF-8 处理标准输入输出。
+ */
+static std::string invoke(const std::string &input) {
+    writeFile("in.bin", input);
+    std::remove("out.bin");
+    std::remove("err.bin");
+#ifdef _WIN32
+    int rc = std::system("..\\..\\sports.exe < in.bin > out.bin 2> err.bin");
+#else
+    int rc = std::system("../../sports < in.bin > out.bin 2> err.bin");
+#endif
+    std::string out = readFile("out.bin");
+    std::string err = readFile("err.bin");
+    if (rc != 0)
+        throw std::runtime_error("被测程序返回非零退出码 " + numberText(rc)
+                                 + "\n" + tailText(out, 1500) + "\nSTDERR: " + tailText(err, 400));
+    if (!err.empty())
+        throw std::runtime_error("标准错误不为空：" + tailText(err, 400));
+    return out;
+}
+
+static std::string writeFixture(const std::string &name, const std::string &data) {
+    writeFile("fixtures/" + name, data);
+    return "fixtures/" + name;
+}
+
+/* ------------------------------ 用例注册与结果 ------------------------------ */
+
+struct TestCase {
+    std::string id;
+    std::string group;
+    std::string action;
+    std::string expected;
+    std::function<std::string()> body;
+};
+
+struct ResultRow {
+    std::string id;
+    std::string group;
+    std::string action;
+    std::string expected;
+    std::string observed;
+    std::string result;
+};
+
+static std::vector<TestCase> &cases() {
+    static std::vector<TestCase> all;
+    return all;
+}
+
+static void addCase(const std::string &id, const std::string &group,
+                    const std::string &action, const std::string &expected,
+                    const std::function<std::string()> &body) {
+    TestCase item;
+    item.id = id;
+    item.group = group;
+    item.action = action;
+    item.expected = expected;
+    item.body = body;
+    cases().push_back(item);
+}
+
+/* ------------------------------ 一、菜单与数值输入 ------------------------------ */
+
+static void buildCliCases() {
+    addCase("C-CLI-01", "菜单输入", "abc 后输入 0",
+            "提示 0~11 的整数并重问；随后正常退出", []() -> std::string {
+        std::string out = invoke("abc\n0\n");
+        exactly(out, MENU_ERR, 1);
+        requireText(out, {"已退出。"});
+        return "提示 1 次并正常退出";
+    });
+
+    addCase("C-CLI-02", "菜单输入", "1.5 / 0x1 / 1e0 / 1abc / 12 / -1 / 30 位整数",
+            "全部拒绝，不进入任何业务操作", []() -> std::string {
+        std::vector<std::string> tokens;
+        tokens.push_back("1.5");
+        tokens.push_back("0x1");
+        tokens.push_back("1e0");
+        tokens.push_back("1abc");
+        tokens.push_back("12");
+        tokens.push_back("-1");
+        tokens.push_back(std::string(30, '9'));
+        std::string input;
+        for (std::size_t i = 0; i < tokens.size(); ++i) input += tokens[i] + "\n";
+        input += "0\n";
+        std::string out = invoke(input);
+        exactly(out, MENU_ERR, static_cast<int>(tokens.size()));
+        forbidText(out, {"加载路径：", "保存路径："});
+        requireText(out, {"已退出。"});
+        return numberText(static_cast<int>(tokens.size())) + " 种非法数值均重问后退出";
+    });
+
+    addCase("C-CLI-03", "菜单输入", "空行、仅空格行，然后 0",
+            "空行提示不能为空；空格行提示整数范围", []() -> std::string {
+        std::string out = invoke("\n   \n0\n");
+        exactly(out, "不能为空。", 1);
+        exactly(out, MENU_ERR, 1);
+        requireText(out, {"已退出。"});
+        return "空行与空白行分别拒绝";
+    });
+
+    addCase("C-CLI-04", "菜单输入", "100 个字符的一行，然后 0",
+            "丢弃整行并提示输入过长，下一次输入不受影响", []() -> std::string {
+        std::string out = invoke(std::string(100, '1') + "\n0\n");
+        exactly(out, "输入过长，请重新输入。", 1);
+        requireText(out, {"已退出。"});
+        forbidText(out, {"加载路径："});
+        return "过长输入被整行丢弃后正常退出";
+    });
+
+    addCase("C-CLI-05", "菜单输入", "字节串 1\\x00junk 作为菜单项",
+            "拒绝含空字符的整行，不能把前缀 1 当选项", []() -> std::string {
+        std::string out = invoke(std::string("1\0junk\n", 7) + "0\n");
+        exactly(out, "输入包含非法字符，请重新输入。", 1);
+        forbidText(out, {"加载路径：", "保存路径："});
+        requireText(out, {"已退出。"});
+        return "含 NUL 的菜单行被拒绝";
+    });
+
+    addCase("C-CLI-06", "菜单输入", "字节串 1\\r1 作为菜单项",
+            "行内 CR 被拒绝，不能拼成菜单项 11", []() -> std::string {
+        std::string out = invoke("1\r1\nout.txt\n0\n");
+        exactly(out, "输入包含非法字符，请重新输入。", 1);
+        forbidText(out, {"保存路径：", "已保存到 out.txt"});
+        requireText(out, {"已退出。"});
+        if (pathExists("out.txt")) throw std::runtime_error("含行内 CR 的输入仍触发了保存");
+        return "含行内 CR 的菜单行被拒绝且未保存";
+    });
+
+    addCase("C-CLI-07", "菜单输入", "同一操作改用 CRLF 作为行结束符",
+            "正常加载 items.txt 并统计", []() -> std::string {
+        std::string out = invoke("1\r\ndata/items.txt\r\n9\r\n0\r\n");
+        requireText(out, {"已加载 5 种器材。", OLD_STOCK, "已退出。"});
+        return "CRLF 行结束符正常兼容";
+    });
+
+    addCase("C-CLI-08", "菜单输入", "首尾空白、正号和前导零组成的 +01",
+            "按整数 1 接受并允许继续加载", []() -> std::string {
+        std::string out = invoke(" +01 \ndata/items.txt\n9\n0\n");
+        requireText(out, {"已加载 5 种器材。", OLD_STOCK});
+        forbidText(out, {MENU_ERR});
+        return "+01 被规范解析为菜单项 1";
+    });
+
+    addCase("C-CLI-09", "查询输入", "二级菜单输入 abc、9，再输入 3",
+            "两次提示 1~3 的整数；随后列出全部", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n2\nabc\n9\n3\n0\n");
+        exactly(out, "请输入 1 到 3 之间的整数。", 2);
+        requireText(out, {"共找到 5 种器材。"});
+        return "非法二级选项被拒绝后正常查询";
+    });
+
+    addCase("C-CLI-10", "查询输入",
+            "查询编号依次输入 0、-1、1000000、abc，最后 999999",
+            "前四个被入口校验拦住，999999 提示未找到", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n2\n1\n0\n-1\n1000000\nabc\n999999\n0\n");
+        exactly(out, ID_ERR, 4);
+        requireText(out, {"未找到器材。"});
+        return "4 个越界/非数字编号被拦住，界内编号正常查询";
+    });
+
+    addCase("C-CLI-11", "新增输入", "总数量依次输入 -1、10000、abc，再输入 4",
+            "三次提示 0~9999 的整数，随后按 4 新增", []() -> std::string {
+        std::string out = invoke(
+            "1\ndata/items.txt\n3\n200\n垫子\n体能\n-1\n10000\nabc\n4\n2\n1\n200\n0\n1\n");
+        exactly(out, TOTAL_ERR, 3);
+        requireText(out, {"200 | 垫子 | 体能 | 总量 4 | 已借 0 | 可借 4"});
+        return "3 个非法总量被拦住，随后可按界内值新增";
+    });
+
+    addCase("C-CLI-12", "借出输入", "借出数量依次输入 abc、0、-1、10000，再输入 1",
+            "四次提示 1~9999 的整数；随后只借出 1 件", []() -> std::string {
+        std::string out = invoke(
+            "1\ndata/items.txt\n6\n101\nabc\n0\n-1\n10000\n1\n2\n1\n101\n0\n1\n");
+        exactly(out, COUNT_ERR, 4);
+        requireText(out, {"101 | 篮球 | 球类 | 总量 12 | 已借 4 | 可借 8"});
+        return "4 个非法数量被拦住，101 仅增加借出 1";
+    });
+
+    addCase("C-CLI-13", "路径输入", "加载路径先输入 512 个 a，再输入正常路径",
+            "提示输入过长并重问路径，随后正常加载", []() -> std::string {
+        std::string out = invoke("1\n" + std::string(512, 'a') + "\ndata/items.txt\n9\n0\n");
+        exactly(out, "输入过长，请重新输入。", 1);
+        requireText(out, {"已加载 5 种器材。", OLD_STOCK});
+        return "过长路径未截断使用，重问后正常加载";
+    });
+}
+
+/* ------------------------------ 二、名称和类别 ------------------------------ */
+
+static const char *QUERY_200 = "2\n1\n200\n0\n";
+
+static void buildTextCases() {
+    addCase("C-TEXT-01", "文本字段", "新增时名称直接按空回车，再输入垫子",
+            "提示不能为空并重问，之后正常新增", []() -> std::string {
+        std::string out = invoke(
+            "1\ndata/items.txt\n3\n200\n\n垫子\n体能\n4\n2\n1\n200\n0\n1\n");
+        exactly(out, "不能为空。", 1);
+        requireText(out, {"操作成功。", "200 | 垫子 | 体能 | 总量 4 | 已借 0 | 可借 4"});
+        return "空名称被重问，修正后可新增";
+    });
+
+    addCase("C-TEXT-02", "文本字段", "新增 200，名称仅含空格和制表符",
+            "拒绝新增；查询 200 未找到，且不产生未保存标记", []() -> std::string {
+        std::string out = invoke(std::string("1\ndata/items.txt\n3\n200\n \t \n体能\n4\n")
+                                 + QUERY_200);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。", "已退出。"});
+        forbidText(out, {"有未保存修改。"});
+        return "空白名称被拒绝且未新增";
+    });
+
+    addCase("C-TEXT-03", "文本字段", "新增 200，类别仅含空格和制表符",
+            "拒绝新增并保持原表，不产生未保存标记", []() -> std::string {
+        std::string out = invoke(std::string("1\ndata/items.txt\n3\n200\n垫子\n \t \n4\n")
+                                 + QUERY_200);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。", "已退出。"});
+        forbidText(out, {"有未保存修改。"});
+        return "空白类别被拒绝且未新增";
+    });
+
+    addCase("C-TEXT-04", "文本字段", "新增 200，名称仅含一个全角空格 U+3000",
+            "视为空白文本拒绝，不写入空名称记录", []() -> std::string {
+        std::string out = invoke(std::string("1\ndata/items.txt\n3\n200\n　\n体能\n4\n")
+                                 + QUERY_200);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。"});
+        forbidText(out, {"有未保存修改。"});
+        return "全角空格名称被拒绝";
+    });
+
+    addCase("C-TEXT-05", "文本字段", "新增 200，名称含竖线 A|B",
+            "拒绝含分隔符的名称，记录未新增", []() -> std::string {
+        std::string out = invoke(std::string("1\ndata/items.txt\n3\n200\nA|B\n体能\n4\n")
+                                 + QUERY_200);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。"});
+        forbidText(out, {"有未保存修改。"});
+        return "名称中的竖线被拒绝";
+    });
+
+    addCase("C-TEXT-06", "文本字段", "新增 200，类别含竖线 体|能",
+            "拒绝含分隔符的类别，记录未新增", []() -> std::string {
+        std::string out = invoke(std::string("1\ndata/items.txt\n3\n200\n垫子\n体|能\n4\n")
+                                 + QUERY_200);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。"});
+        forbidText(out, {"有未保存修改。"});
+        return "类别中的竖线被拒绝";
+    });
+
+    addCase("C-TEXT-07", "文本字段", "新增 200，名称仅含垂直制表符 U+000B",
+            "按空白控制字符拒绝，查询 200 未找到", []() -> std::string {
+        std::string out = invoke(std::string("1\ndata/items.txt\n3\n200\n\x0b\n体能\n4\n")
+                                 + QUERY_200);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。"});
+        forbidText(out, {"有未保存修改。"});
+        return "仅含垂直制表符的名称被拒绝";
+    });
+
+    addCase("C-TEXT-08", "文本字段", "新增 200，名称中间夹制表符 A\\tB",
+            "按控制字符拒绝，查询 200 未找到", []() -> std::string {
+        std::string out = invoke(std::string("1\ndata/items.txt\n3\n200\nA\tB\n体能\n4\n")
+                                 + QUERY_200);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。"});
+        forbidText(out, {"有未保存修改。"});
+        return "名称中的制表符被拒绝";
+    });
+
+    addCase("C-TEXT-09", "文本字段", "新增 200，名称输入非法 UTF-8 字节 FF FE",
+            "拒绝非法编码，不能进入库存", []() -> std::string {
+        std::string payload = "1\ndata/items.txt\n3\n200\n";
+        payload += "\xFF\xFE\n";
+        payload += "体能\n4\n";
+        payload += QUERY_200;
+        std::string out = invoke(payload);
+        requireText(out, {BAD_FIELD, "操作未完成。", "未找到器材。"});
+        forbidText(out, {"有未保存修改。"});
+        return "非法 UTF-8 名称被拒绝";
+    });
+
+    addCase("C-TEXT-10", "文本字段", "新增 200，名称行输入 AB\\x00TAIL，再重输垫子",
+            "含 NUL 的行被拒绝并重问，最终名称只能是垫子", []() -> std::string {
+        std::string payload = "1\ndata/items.txt\n3\n200\n";
+        payload += std::string("AB\0TAIL\n", 8);
+        payload += "垫子\n体能\n4\n2\n1\n200\n0\n1\n";
+        std::string out = invoke(payload);
+        exactly(out, "输入包含非法字符，请重新输入。", 1);
+        requireText(out, {"操作成功。", "200 | 垫子 | 体能 | 总量 4 | 已借 0 | 可借 4"});
+        forbidText(out, {"| AB |"});
+        return "含 NUL 的名称行被拒绝，未发生截断入库";
+    });
+
+    addCase("C-TEXT-11", "文本边界", "新增 200，名称恰为 63 个 ASCII 字符",
+            "接受 63 字节名称，可按原样查询", []() -> std::string {
+        std::string name(63, 'a');
+        std::string out = invoke("1\ndata/items.txt\n3\n200\n" + name
+                                 + "\n体能\n1\n2\n1\n200\n0\n1\n");
+        requireText(out, {"操作成功。", "200 | " + name + " | 体能 | 总量 1 | 已借 0 | 可借 1"});
+        forbidText(out, {"输入过长，请重新输入。"});
+        return "63 字节名称接受";
+    });
+
+    addCase("C-TEXT-12", "文本边界", "名称先输入 64 个 ASCII 字符，再重输垫子",
+            "提示输入过长并重问，只新增修正后的垫子", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n3\n200\n" + std::string(64, 'a')
+                                 + "\n垫子\n体能\n4\n2\n1\n200\n0\n1\n");
+        exactly(out, "输入过长，请重新输入。", 1);
+        requireText(out, {"200 | 垫子 | 体能 | 总量 4 | 已借 0 | 可借 4"});
+        forbidText(out, {std::string(63, 'a') + " |"});
+        return "64 字节名称被拒并重问成功";
+    });
+
+    addCase("C-TEXT-13", "文本边界", "新增 200，名称恰为 21 个汉字（63 字节）",
+            "按 UTF-8 字节数判定为合法，可新增并查询", []() -> std::string {
+        std::string name = repeatText("球", 21);
+        std::string out = invoke("1\ndata/items.txt\n3\n200\n" + name
+                                 + "\n体能\n1\n2\n1\n200\n0\n1\n");
+        requireText(out, {"操作成功。", "200 | " + name + " | 体能 | 总量 1 | 已借 0 | 可借 1"});
+        return "21 个汉字（63 字节）名称接受且未截断";
+    });
+
+    addCase("C-TEXT-14", "文本边界", "名称先输入 22 个汉字（66 字节），再重输垫子",
+            "按字节长度判超长并重问，不存半截汉字", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n3\n200\n" + repeatText("球", 22)
+                                 + "\n垫子\n体能\n4\n2\n1\n200\n0\n1\n");
+        exactly(out, "输入过长，请重新输入。", 1);
+        requireText(out, {"200 | 垫子 | 体能 | 总量 4 | 已借 0 | 可借 4"});
+        return "66 字节多字节名称被拒并重问成功";
+    });
+
+    addCase("C-TEXT-15", "文本边界", "新增 200，类别恰为 31 个 ASCII 字符",
+            "接受 31 字节类别，可新增并查询", []() -> std::string {
+        std::string category(31, 'c');
+        std::string out = invoke("1\ndata/items.txt\n3\n200\n垫子\n" + category
+                                 + "\n1\n2\n1\n200\n0\n1\n");
+        requireText(out, {"操作成功。", "200 | 垫子 | " + category + " | 总量 1 | 已借 0 | 可借 1"});
+        return "31 字节类别接受";
+    });
+
+    addCase("C-TEXT-16", "文本边界", "类别先输入 32 个 ASCII 字符，再重输体能",
+            "提示输入过长并重问，只新增修正后的记录", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n3\n200\n垫子\n" + std::string(32, 'c')
+                                 + "\n体能\n4\n2\n1\n200\n0\n1\n");
+        exactly(out, "输入过长，请重新输入。", 1);
+        requireText(out, {"200 | 垫子 | 体能 | 总量 4 | 已借 0 | 可借 4"});
+        return "32 字节类别被拒并重问成功";
+    });
+
+    addCase("C-TEXT-17", "修改操作", "修改 101 的名称为空格/制表符",
+            "拒绝修改并提示字段不合法，原篮球记录保持不变", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n5\n101\n \t \n球类\n12\n2\n1\n101\n0\n");
+        requireText(out, {"字段不合法或新总量小于已借出数量。", "操作未完成。",
+                          "101 | 篮球 | 球类 | 总量 12 | 已借 3"});
+        forbidText(out, {"有未保存修改。"});
+        return "非法修改被拒绝，101 原值未变";
+    });
+
+    addCase("C-TEXT-18", "文本编码", "新增 200，名称为四字节 UTF-8 的 🏀球拍",
+            "合法四字节 UTF-8 被接受，新增后可查询", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n3\n200\n🏀球拍\n球类\n2\n2\n1\n200\n0\n1\n");
+        requireText(out, {"操作成功。", "200 | 🏀球拍 | 球类 | 总量 2 | 已借 0 | 可借 2"});
+        return "四字节 UTF-8 名称正常接受";
+    });
+}
+
+/* ------------------------------ 三、文件读取 ------------------------------ */
+
+static std::string stripPeriod(std::string text) {
+    const std::string mark = "。";
+    if (text.size() >= mark.size()
+        && text.compare(text.size() - mark.size(), mark.size(), mark) == 0)
+        text.erase(text.size() - mark.size());
+    return text;
+}
+
+static void addRejectFile(const std::string &cid, const std::string &action,
+                          const std::vector<std::string> &payloads,
+                          const std::string &message, int rows = 0) {
+    std::string expected = "拒绝并提示“" + message + "”，已读 " + numberText(rows)
+                         + " 行，旧表保持 5/56/24/32";
+    addCase(cid, "文件读取", action, expected,
+            [cid, payloads, message, rows]() -> std::string {
+        for (std::size_t i = 0; i < payloads.size(); ++i) {
+            std::string rel = writeFixture(
+                cid + "_" + numberText(static_cast<int>(i)) + ".txt", payloads[i]);
+            std::string out = invoke("1\ndata/items.txt\n1\n" + rel + "\n9\n0\n");
+            requireText(out, {message, failedRow(rows), OLD_STOCK, "操作未完成。"});
+            exactly(out, "操作成功。", 1);
+            exactly(out, "操作未完成。", 1);
+        }
+        return "拒绝：" + stripPeriod(message) + "；旧表仍为 5/56/24/32";
+    });
+}
+
+static void addAcceptFile(const std::string &cid, const std::string &action,
+                          const std::string &payload, int count,
+                          const std::string &stats) {
+    std::string expected = "接受并加载 " + numberText(count) + " 种；" + stats;
+    addCase(cid, "文件格式", action, expected,
+            [cid, payload, count, stats]() -> std::string {
+        std::string rel = writeFixture(cid + ".txt", payload);
+        std::string out = invoke("1\n" + rel + "\n9\n0\n");
+        requireText(out, {"已加载 " + numberText(count) + " 种器材。", stats, "已退出。"});
+        forbidText(out, {"加载失败", "操作未完成。"});
+        return "接受：已加载 " + numberText(count) + " 种；" + stats;
+    });
+}
+
+static void buildFileCases() {
+    addAcceptFile("C-FILE-01", "文件末行无换行符：101|篮球|球类|3|1",
+                  "101|篮球|球类|3|1", 1, "品种 1 | 总量 3 | 已借 1 | 可借 2");
+    addAcceptFile("C-FILE-02", "两行数据均用 CRLF 结束",
+                  "101|篮球|球类|3|1\r\n102|足球|球类|2|0\r\n", 2,
+                  "品种 2 | 总量 5 | 已借 1 | 可借 4");
+    addAcceptFile("C-FILE-03", "正常文件开头带 UTF-8 BOM",
+                  std::string("\xEF\xBB\xBF") + "101|篮球|球类|3|1\n", 1,
+                  "品种 1 | 总量 3 | 已借 1 | 可借 2");
+    addAcceptFile("C-FILE-04", "完全空的文件", "", 0,
+                  "品种 0 | 总量 0 | 已借 0 | 可借 0");
+    addAcceptFile("C-FILE-05", "边界全零：1|零库存|类别|0|0",
+                  "1|零库存|类别|0|0\n", 1,
+                  "品种 1 | 总量 0 | 已借 0 | 可借 0");
+    addAcceptFile("C-FILE-06", "所有上限：编号 999999、名称 63 字节、类别 31 字节、总量/已借 9999",
+                  "999999|" + repeatText("名", 21) + "|" + std::string(31, 'a')
+                      + "|9999|9999\n", 1,
+                  "品种 1 | 总量 9999 | 已借 9999 | 可借 0");
+
+    addRejectFile("C-FILE-07", "仅含一个换行的文件", std::vector<std::string>(1, "\n"),
+                  "字段不足五列。");
+    addRejectFile("C-FILE-08", "仅含 UTF-8 BOM 的文件",
+                  std::vector<std::string>(1, "\xEF\xBB\xBF"), "字段不足五列。");
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back("101|篮球|球类|3|1\n\n");
+        addRejectFile("C-FILE-09", "第一行合法，第二行为空行", payloads,
+                      "字段不足五列。", 1);
+    }
+    addRejectFile("C-FILE-10", "缺少一列：101|篮球|球类|3",
+                  std::vector<std::string>(1, "101|篮球|球类|3\n"), "字段不足五列。");
+    addRejectFile("C-FILE-11", "多出第六列：101|篮球|球类|3|0|X",
+                  std::vector<std::string>(1, "101|篮球|球类|3|0|X\n"), "字段超过五列。");
+    addRejectFile("C-FILE-12", "编号下界越界：0",
+                  std::vector<std::string>(1, "0|篮球|球类|3|0\n"), BAD_FIELD);
+    {
+        std::vector<std::string> payloads;
+        const char *tokens[] = {"1000000", "-1", "+1", " 1", "0x1", "１"};
+        for (std::size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); ++i)
+            payloads.push_back(std::string(tokens[i]) + "|篮球|球类|3|0\n");
+        addRejectFile("C-FILE-13", "编号格式非法：1000000、-1、+1、前导空格、0x1、全角１",
+                      payloads, "编号或数量格式错误。");
+    }
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back(std::string(30, '9') + "|篮球|球类|3|0\n");
+        payloads.push_back("101|篮球|球类|12345|0\n");
+        payloads.push_back("101|篮球|球类|3|12345\n");
+        addRejectFile("C-FILE-14", "数字字段超长溢出：编号/总量/已借分别为 30 位、5 位、5 位整数",
+                      payloads, "编号或数量格式错误。");
+    }
+    addRejectFile("C-FILE-15", "重复编号的十进制写法不同：首行 001，次行 1",
+                  std::vector<std::string>(1, "001|篮球|球类|3|0\n1|足球|球类|2|0\n"),
+                  "编号 1 重复。", 1);
+    addRejectFile("C-FILE-16", "已借量大于总量：101|篮球|球类|2|3",
+                  std::vector<std::string>(1, "101|篮球|球类|2|3\n"), BAD_FIELD);
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back("101|篮球|球类|10000|0\n");
+        payloads.push_back("101|篮球|球类|9999|10000\n");
+        payloads.push_back("101|篮球|球类|3|-1\n");
+        payloads.push_back("101|篮球|球类|3|+1\n");
+        payloads.push_back("101|篮球|球类|-1|0\n");
+        addRejectFile("C-FILE-17", "总量/已借超上限或为负/带符号：10000、-1、+1、3",
+                      payloads, "编号或数量格式错误。");
+    }
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back("101||球类|3|0\n");
+        payloads.push_back("101|   |球类|3|0\n");
+        payloads.push_back("101| \t |球类|3|0\n");
+        payloads.push_back("101|篮球||3|0\n");
+        payloads.push_back("101|篮球| \t |3|0\n");
+        addRejectFile("C-FILE-18", "名称为空、仅空格、仅空格和制表符；类别同理",
+                      payloads, BAD_FIELD);
+    }
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back("101|" + std::string(64, 'a') + "|球类|3|0\n");
+        payloads.push_back("101|" + repeatText("名", 22) + "|球类|3|0\n");
+        addRejectFile("C-FILE-19", "名称 64 字节（64 个 ASCII 或 22 个汉字）",
+                      payloads, BAD_FIELD);
+    }
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back("101|篮球|" + std::string(32, 'c') + "|3|0\n");
+        payloads.push_back("101|篮球|" + repeatText("类", 11) + "|3|0\n");
+        addRejectFile("C-FILE-20", "类别 32 字节（32 个 ASCII 或 11 个汉字）",
+                      payloads, BAD_FIELD);
+    }
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back("101|　|球类|3|0\n");
+        payloads.push_back("101|\x0b|球类|3|0\n");
+        payloads.push_back("101|\x0c|球类|3|0\n");
+        payloads.push_back(std::string("101|") + "\xC2\x85" + "|球类|3|0\n");
+        addRejectFile("C-FILE-21", "名称为全角空格 U+3000、仅 VT、仅 FF、仅 NEL U+0085",
+                      payloads, BAD_FIELD);
+    }
+    {
+        std::vector<std::string> payloads;
+        payloads.push_back("101|A\tB|球类|3|0\n");
+        payloads.push_back(std::string("101|A") + "\x1b" + "B|球类|3|0\n");
+        payloads.push_back(std::string("101|A") + "\x7f" + "B|球类|3|0\n");
+        addRejectFile("C-FILE-22", "名称夹 ASCII 控制字符：A\\tB、A\\x1bB、A\\x7fB",
+                      payloads, BAD_FIELD);
+    }
+    addRejectFile("C-FILE-23", "名称含孤立 CR：101|A\\rB|球类|3|0",
+                  std::vector<std::string>(1, "101|A\rB|球类|3|0\n"), BAD_FIELD);
+    {
+        std::string payload = "101|A";
+        payload.push_back('\0');
+        payload += "B|球类|3|0\n";
+        addRejectFile("C-FILE-24", "文件内容含 NUL：101|A\\x00B|球类|3|0",
+                      std::vector<std::string>(1, payload), "行过长或含有非法空字符。");
+    }
+    addRejectFile("C-FILE-25", "首行超过长度上限：512 个数字再接五列内容",
+                  std::vector<std::string>(1, std::string(512, '1') + "|篮球|球类|3|0\n"),
+                  "行过长或含有非法空字符。");
+    {
+        std::vector<std::string> badNames;
+        badNames.push_back("\x80");
+        badNames.push_back("\xC0\xAF");
+        badNames.push_back("\xE4\xB8");
+        badNames.push_back("\xED\xA0\x80");
+        badNames.push_back("\xF4\x90\x80\x80");
+        badNames.push_back("\xC2\x85");
+        badNames.push_back("\xFF");
+        badNames.push_back("\xFE");
+        std::vector<std::string> payloads;
+        for (std::size_t i = 0; i < badNames.size(); ++i)
+            payloads.push_back(std::string("101|") + badNames[i] + "|球类|3|0\n");
+        addRejectFile("C-FILE-26",
+                      "名称含八类非法 UTF-8：孤立续字节、过长编码、截断、代理项、越界码点、C1 控制、FF、FE",
+                      payloads, BAD_FIELD);
+    }
+    addRejectFile("C-FILE-27", "第一行合法，第二行已借大于总量",
+                  std::vector<std::string>(1,
+                      "101|篮球|球类|3|1\n102|足球|球类|2|3\n"), BAD_FIELD, 1);
+
+    addCase("C-FILE-28", "文件格式",
+            "编号带前导零 000101，名称为 🏀篮球，加载后按 101 查询",
+            "按数值 101 规范化加载，四字节 UTF-8 正常显示", []() -> std::string {
+        std::string rel = writeFixture("C-FILE-28.txt", "000101|🏀篮球|球类|5|2\n");
+        std::string out = invoke("1\n" + rel + "\n2\n1\n101\n9\n0\n");
+        requireText(out, {"已加载 1 种器材。",
+                          "101 | 🏀篮球 | 球类 | 总量 5 | 已借 2 | 可借 3",
+                          "品种 1 | 总量 5 | 已借 2 | 可借 3"});
+        return "前导零编号规范为 101；四字节 UTF-8 名称加载成功";
+    });
+
+    addCase("C-FILE-29", "文件读取", "已有数据时加载不存在的文件 missing.txt",
+            "提示打开失败，原 5 种库存完整保留", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n1\nmissing.txt\n9\n0\n");
+        requireText(out, {"打开失败，请检查文件路径。", "操作未完成。", OLD_STOCK});
+        return "不存在文件打开失败，旧表保持 5/56/24/32";
+    });
+
+    addCase("C-FILE-30", "文件读取", "旧式 CR-only 行结束的两行数据",
+            "不把单独 CR 当换行，整份文件拒绝且旧表保留", []() -> std::string {
+        std::string rel = writeFixture("C-FILE-30.txt",
+            "101|篮球|球类|3|1\r102|足球|球类|2|0\r");
+        std::string out = invoke("1\ndata/items.txt\n1\n" + rel + "\n9\n0\n");
+        requireText(out, {"加载失败", "操作未完成。", OLD_STOCK});
+        return "仅用 CR 分隔的记录被拒绝，旧表保持不变";
+    });
+}
+
+/* ------------------------------ 四、库存业务异常与边界 ------------------------------ */
+
+static void buildStockCases() {
+    addCase("C-STOCK-01", "借出边界", "103 可借 2，尝试借 3",
+            "拒绝借出，103 仍已借 8、可借 2", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n6\n103\n3\n2\n1\n103\n0\n");
+        requireText(out, {"借出数量无效或库存不足。",
+                          "103 | 羽毛球拍 | 球拍 | 总量 10 | 已借 8 | 可借 2"});
+        forbidText(out, {"有未保存修改。"});
+        return "超量借出拒绝，103 库存未变";
+    });
+
+    addCase("C-STOCK-02", "借出边界", "103 借完最后 2 件后再借 1 件",
+            "第一次成功并提醒低库存；第二次库存不足，仍为已借 10", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n6\n103\n2\n6\n103\n1\n2\n1\n103\n0\n1\n");
+        const std::string line = "103 | 羽毛球拍 | 球拍 | 总量 10 | 已借 10 | 可借 0";
+        requireText(out, {"提醒：可借数量不超过 2。", line, "借出数量无效或库存不足。"});
+        exactly(out, line, 2);
+        return "借至 0 成功，再借 1 件被拒且未超借";
+    });
+
+    addCase("C-STOCK-03", "归还边界", "104 已借 5，尝试归还 6",
+            "拒绝归还，104 仍已借 5、可借 1", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n7\n104\n6\n2\n1\n104\n0\n");
+        requireText(out, {"归还数量无效或超过已借数量。",
+                          "104 | 乒乓球拍 | 球拍 | 总量 6 | 已借 5 | 可借 1"});
+        forbidText(out, {"有未保存修改。"});
+        return "超量归还拒绝，104 库存未变";
+    });
+
+    addCase("C-STOCK-04", "归还边界", "105 从未借出，尝试归还 1",
+            "拒绝归还，105 仍已借 0", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n7\n105\n1\n2\n1\n105\n0\n");
+        requireText(out, {"归还数量无效或超过已借数量。",
+                          "105 | 跳绳 | 体能 | 总量 20 | 已借 0 | 可借 20"});
+        forbidText(out, {"有未保存修改。"});
+        return "未借出器材归还被拒";
+    });
+
+    addCase("C-STOCK-05", "归还边界", "104 恰好归还已借的 5 件",
+            "成功，已借变 0；全表已借 19、可借 37", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n7\n104\n5\n2\n1\n104\n9\n0\n1\n");
+        requireText(out, {"104 | 乒乓球拍 | 球拍 | 总量 6 | 已借 0 | 可借 6",
+                          "品种 5 | 总量 56 | 已借 19 | 可借 37"});
+        forbidText(out, {"归还数量无效"});
+        return "还清 104 成功，汇总变为已借 19、可借 37";
+    });
+
+    addCase("C-STOCK-06", "借出边界", "101 可借 9，尝试借 9999",
+            "拒绝超量借出，101 仍已借 3", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n6\n101\n9999\n2\n1\n101\n0\n");
+        requireText(out, {"借出数量无效或库存不足。",
+                          "101 | 篮球 | 球类 | 总量 12 | 已借 3 | 可借 9"});
+        forbidText(out, {"有未保存修改。"});
+        return "借 9999 被拒，101 库存未变";
+    });
+
+    addCase("C-STOCK-07", "修改边界", "把 103 总量从 10 改为 7（小于已借 8）",
+            "拒绝修改，103 总量仍为 10", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n5\n103\n羽毛球拍\n球拍\n7\n2\n1\n103\n0\n");
+        requireText(out, {"字段不合法或新总量小于已借出数量。",
+                          "103 | 羽毛球拍 | 球拍 | 总量 10 | 已借 8 | 可借 2"});
+        forbidText(out, {"有未保存修改。"});
+        return "新总量小于已借量被拒，103 原值保留";
+    });
+
+    addCase("C-STOCK-08", "删除边界", "删除尚有 8 件借出的 103",
+            "拒绝删除，103 仍可查询", []() -> std::string {
+        std::string out = invoke("1\ndata/items.txt\n4\n103\n2\n1\n103\n0\n");
+        requireText(out, {"器材尚未还清，不能删除。",
+                          "103 | 羽毛球拍 | 球拍 | 总量 10 | 已借 8 | 可借 2"});
+        forbidText(out, {"有未保存修改。"});
+        return "有未还清借出时删除被拒，记录仍存在";
+    });
+
+    addCase("C-STOCK-09", "新增边界", "新增时输入已存在编号 105 的前导零形式 0105",
+            "按整数 105 识别为重复，原跳绳记录不变", []() -> std::string {
+        std::string out = invoke(
+            "1\ndata/items.txt\n3\n0105\n新跳绳\n体能\n5\n2\n1\n105\n9\n0\n");
+        requireText(out, {"编号 105 重复。", "操作未完成。",
+                          "105 | 跳绳 | 体能 | 总量 20 | 已借 0 | 可借 20", OLD_STOCK});
+        forbidText(out, {"有未保存修改。"});
+        return "0105 规范为 105 后被查重，原表 5 种不变";
+    });
+}
+
+/* ------------------------------ 五、保存失败、覆盖与未保存状态 ------------------------------ */
+
+static void buildSaveCases() {
+    addCase("C-SAVE-01", "保存失败", "借出 101 一件后保存到不存在的目录 missing_dir/out.txt",
+            "保存失败、内存修改仍在、退出仍提示未保存", []() -> std::string {
+        std::string out = invoke(
+            "1\ndata/items.txt\n6\n101\n1\n11\nmissing_dir/out.txt\n"
+            "2\n1\n101\n0\n0\n0\n1\n");
+        requireText(out, {
+            "无法创建临时文件，请检查路径、权限或同名 .tmp 文件。",
+            "操作未完成。",
+            "101 | 篮球 | 球类 | 总量 12 | 已借 4 | 可借 8",
+            "有未保存修改。放弃修改并继续？"
+        });
+        if (pathExists("missing_dir")) throw std::runtime_error("不存在的目录不应被创建");
+        return "保存到缺失目录失败；修改留在内存且继续提示未保存";
+    });
+
+    addCase("C-SAVE-02", "保存失败", "存在拦截文件 existing.txt.tmp 时保存到 existing.txt",
+            "拒绝覆盖目标，既不破坏 .tmp 也不修改目标，内存修改保留", []() -> std::string {
+        writeFile("existing.txt", "OLD-TARGET\n");
+        writeFile("existing.txt.tmp", "sentinel-tmp");
+        std::string out = invoke(
+            "1\ndata/items.txt\n6\n101\n1\n11\nexisting.txt\n"
+            "2\n1\n101\n0\n1\n");
+        requireText(out, {"无法创建临时文件，请检查路径、权限或同名 .tmp 文件。",
+                          "操作未完成。",
+                          "101 | 篮球 | 球类 | 总量 12 | 已借 4 | 可借 8"});
+        if (readFile("existing.txt") != "OLD-TARGET\n"
+            || readFile("existing.txt.tmp") != "sentinel-tmp")
+            throw std::runtime_error("保存失败后目标文件或已有 .tmp 被改写");
+        return "被已有 .tmp 拦截；目标与 .tmp 内容均原样保留";
+    });
+
+    addCase("C-SAVE-03", "保存失败", "保存路径指向已有目录 blocked_target",
+            "写入后替换失败，提示保存失败且创建出的临时文件被清理", []() -> std::string {
+        makeDir("blocked_target");
+        std::string out = invoke(
+            "1\ndata/items.txt\n6\n101\n1\n11\nblocked_target\n"
+            "2\n1\n101\n0\n1\n");
+        requireText(out, {"保存失败，请检查路径及写入权限。", "操作未完成。",
+                          "101 | 篮球 | 球类 | 总量 12 | 已借 4 | 可借 8"});
+        if (!isDirectory("blocked_target") || pathExists("blocked_target.tmp"))
+            throw std::runtime_error("保存失败的清理状态不正确");
+        return "目标为目录时替换失败，临时文件已删除且内存修改仍在";
+    });
+
+    addCase("C-SAVE-04", "保存覆盖", "预置旧内容的 overwrite.txt 被成功覆盖后重读并统计",
+            "覆盖成功、文件内容正确、无 .tmp 残留、重读后已借 25", []() -> std::string {
+        writeFile("overwrite.txt", "OLD\n");
+        std::string out = invoke(
+            "1\ndata/items.txt\n6\n101\n1\n11\noverwrite.txt\n1\noverwrite.txt\n9\n0\n");
+        requireText(out, {"已保存到 overwrite.txt", "操作成功。",
+                          "总量 56 | 已借 25 | 可借 31"});
+        std::string expected =
+            "103|羽毛球拍|球拍|10|8\n101|篮球|球类|12|4\n105|跳绳|体能|20|0\n"
+            "102|足球|球类|8|8\n104|乒乓球拍|球拍|6|5\n";
+        if (readFile("overwrite.txt") != expected)
+            throw std::runtime_error("覆盖后的文件内容与预期不一致");
+        if (pathExists("overwrite.txt.tmp"))
+            throw std::runtime_error("成功保存后残留了 .tmp");
+        forbidText(out, {"保存失败", "有未保存修改。"});
+        return "成功覆盖旧目标，内容逐字节正确，无 .tmp 残留，重读已借 25";
+    });
+
+    addCase("C-SAVE-05", "保存边界", "加载空表后另存为 empty_saved.txt，再加载并统计",
+            "成功生成 0 字节文件；重读仍为空表且统计全 0", []() -> std::string {
+        std::string out = invoke(
+            "1\ndata/empty.txt\n11\nempty_saved.txt\n1\nempty_saved.txt\n9\n0\n");
+        requireText(out, {"已保存到 empty_saved.txt", "已加载 0 种器材。",
+                          "品种 0 | 总量 0 | 已借 0 | 可借 0"});
+        if (!pathExists("empty_saved.txt") || !readFile("empty_saved.txt").empty())
+            throw std::runtime_error("空表未保存为 0 字节文件");
+        return "空表可保存为 0 字节文件并再次加载";
+    });
+
+    addCase("C-STATE-01", "状态保持",
+            "借出 101 一件后选择放弃修改去加载非法文件 invalid.txt，再查询并退出",
+            "非法加载失败后仍保留修改后的旧表和未保存标记", []() -> std::string {
+        std::string out = invoke(
+            "1\ndata/items.txt\n6\n101\n1\n1\n1\ndata/invalid.txt\n"
+            "2\n1\n101\n0\n1\n");
+        requireText(out, {"加载失败，已完整读取 1 行，原数据保留。",
+                          "101 | 篮球 | 球类 | 总量 12 | 已借 4 | 可借 8"});
+        exactly(out, "有未保存修改。放弃修改并继续？1 是，0 取消：", 2);
+        return "加载失败后保留内存中已借 4 的记录与未保存标记";
+    });
+}
+
+/* ------------------------------ 六、确定性异常语料 ------------------------------ */
+
+static void buildFuzzCases() {
+    addCase("C-FUZZ-01", "畸形语料", "120 份确定性畸形的库存文件连续尝试加载，最后统计",
+            "120 份全部拒绝；运行不崩溃，原表始终保持 5/56/24/32", []() -> std::string {
+        std::mt19937 rng(20261227u);
+        makeDir("fuzz");
+        std::vector<std::string> lines;
+        for (int i = 0; i < 120; ++i) {
+            int kind = i % 6;
+            std::string payload;
+            if (kind == 0) {
+                std::vector<std::string> fields;
+                fields.push_back("101");
+                fields.push_back("篮球");
+                fields.push_back("球类");
+                fields.push_back("3");
+                fields.push_back("1");
+                fields.erase(fields.begin() + static_cast<long>(rng() % fields.size()));
+                for (std::size_t k = 0; k < fields.size(); ++k) {
+                    if (k != 0) payload += "|";
+                    payload += fields[k];
+                }
+                payload += "\n";
+            } else if (kind == 1) {
+                int total = static_cast<int>(rng() % 9999u);
+                int borrowed = total + 1 + static_cast<int>(rng() % static_cast<unsigned>(9999 - total));
+                payload = "101|篮球|球类|" + numberText(total) + "|" + numberText(borrowed) + "\n";
+            } else if (kind == 2) {
+                std::vector<std::string> fields;
+                fields.push_back("101");
+                fields.push_back("篮球");
+                fields.push_back("球类");
+                fields.push_back("3");
+                fields.push_back("1");
+                const int indexes[] = {0, 3, 4};
+                fields[indexes[rng() % 3u]] =
+                    std::vector<std::string>{"", "abc", "-1", "+1", "1.5", "1000000",
+                                             std::string(30, '9')}[rng() % 7u];
+                for (std::size_t k = 0; k < fields.size(); ++k) {
+                    if (k != 0) payload += "|";
+                    payload += fields[k];
+                }
+                payload += "\n";
+            } else if (kind == 3) {
+                std::vector<std::string> bad;
+                bad.push_back("\x80");
+                bad.push_back("\xC0\xAF");
+                bad.push_back("\xE4\xB8");
+                bad.push_back("\xED\xA0\x80");
+                bad.push_back("\xF4\x90\x80\x80");
+                bad.push_back("\xFF");
+                payload = std::string("101|") + bad[rng() % bad.size()] + "|球类|3|0\n";
+            } else if (kind == 4) {
+                payload = "001|篮球|球类|3|0\n1|足球|球类|2|0\n";
+            } else {
+                std::vector<std::string> choices;
+                choices.push_back("101| \t |球类|3|0\n");
+                std::string nul = "101|A";
+                nul.push_back('\0');
+                nul += "B|球类|3|0\n";
+                choices.push_back(nul);
+                choices.push_back("101|篮球|球类|3|0\n\n");
+                choices.push_back("101|篮球|球类|3|0|X\n");
+                choices.push_back(std::string(512, '1') + "|篮球|球类|3|0\n");
+                payload = choices[rng() % choices.size()];
+            }
+            char name[32];
+            std::snprintf(name, sizeof(name), "fuzz/f%03d.txt", i);
+            writeFile(name, payload);
+            std::string loadName = name;
+            lines.push_back("1\n" + loadName + "\n");
+        }
+        std::string input = "1\ndata/items.txt\n";
+        for (std::size_t i = 0; i < lines.size(); ++i) input += lines[i];
+        input += "9\n0\n";
+        std::string out = invoke(input);
+        exactly(out, "加载失败，已完整读取", 120);
+        requireText(out, {OLD_STOCK, "已退出。"});
+        return "120 份畸形文件全部拒绝，旧表保持 5/56/24/32";
+    });
+
+    addCase("C-FUZZ-02", "随机字节", "120 组含控制字节/非法 UTF-8 的随机菜单行，最后输入 0",
+            "每组都只得到一次可读的拒绝提示；不崩溃、不执行业务操作", []() -> std::string {
+        std::mt19937 rng(20261228u);
+        std::string input;
+        for (int i = 0; i < 120; ++i) {
+            unsigned length = rng() % 90u;
+            input += "bad-";
+            for (unsigned k = 0; k < length; ++k) {
+                unsigned value = rng() % 256u;
+                if (value == 0x0A || value == 0x1A) value = 0x21;
+                input.push_back(static_cast<char>(value));
+            }
+            input.push_back('\n');
+        }
+        input += "0\n";
+        std::string out = invoke(input);
+        std::size_t rejected = countOf(out, MENU_ERR)
+            + countOf(out, "输入包含非法字符，请重新输入。")
+            + countOf(out, "输入过长，请重新输入。");
+        if (rejected != 120u) {
+            throw std::runtime_error("应拒绝 120 行，实际计数 "
+                                     + numberText(static_cast<int>(rejected)) + "\n"
+                                     + tailText(out, 1800));
+        }
+        forbidText(out, {"加载路径：", "保存路径：", "器材编号："});
+        requireText(out, {"已退出。"});
+        return "120 组随机非法菜单输入全部被拒并正常退出";
+    });
+}
+
+/* ------------------------------ 临时目录、报告与主入口 ------------------------------ */
+
+static void resetWork() {
+    removeTree(WORK);
+    if (makeDir(WORK) != 0 || makeDir(WORK + "/data") != 0
+        || makeDir(WORK + "/fixtures") != 0)
+        throw std::runtime_error("无法创建 tests/_abnormal_work");
+    const char *names[] = {"empty.txt", "duplicate.txt", "invalid.txt", "items.txt", "short.txt"};
+    for (std::size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        std::string name = names[i];
+        copyFile("data/" + name, WORK + "/data/" + name);
+    }
+    if (changeDir(WORK) != 0) throw std::runtime_error("无法切换到 tests/_abnormal_work");
+}
+
+static void writeUtf8File(const std::string &path, const std::string &data) {
+#ifdef _WIN32
+    int size = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, NULL, 0);
+    if (size <= 0) throw std::runtime_error("无法转换报告文件名");
+    std::vector<wchar_t> wide(static_cast<std::size_t>(size));
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wide[0], size);
+    std::FILE *fp = _wfopen(&wide[0], L"wb");
+    if (fp == NULL) throw std::runtime_error("无法写入报告：" + path);
+    std::size_t written = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), fp);
+    int closeResult = std::fclose(fp);
+    if (written != data.size() || closeResult != 0)
+        throw std::runtime_error("写入报告失败：" + path);
+#else
+    writeFile(path, data);
+#endif
+}
+
+static std::string csvField(const std::string &value) {
+    if (value.find_first_of(",\"\r\n") == std::string::npos) return value;
+    std::string result = "\"";
+    for (std::string::const_iterator it = value.begin(); it != value.end(); ++it) {
+        if (*it == '"') result += "\"\"";
+        else result.push_back(*it);
+    }
+    result += "\"";
+    return result;
+}
+
+static void writeReports(const std::string &directory, const std::vector<ResultRow> &rows) {
+    if (!pathExists(directory)) {
+        if (makeDir(directory) != 0) throw std::runtime_error("无法创建报告目录：" + directory);
+    }
+    if (!isDirectory(directory)) throw std::runtime_error("报告路径不是目录：" + directory);
+    const std::string csvPath = directory + "/异常数据测试用例.csv";
+    const std::string txtPath = directory + "/异常数据测试记录.txt";
+    std::string csv = "\xEF\xBB\xBF编号,分类,异常输入或操作,预期结果,实测结果,结论\r\n";
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const ResultRow &r = rows[i];
+        csv += csvField(r.id) + "," + csvField(r.group) + "," + csvField(r.action)
+             + "," + csvField(r.expected) + "," + csvField(r.observed) + ","
+             + csvField(r.result) + "\r\n";
+    }
+    std::string txt;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const ResultRow &r = rows[i];
+        txt += r.id + " " + r.result + " | " + r.action + " | " + r.observed + "\n";
+    }
+    writeUtf8File(csvPath, csv);
+    writeUtf8File(txtPath, txt);
+}
+
+static void printUsage(const char *program) {
+    std::printf("用法：%s [--report-dir 目录] [--keep-work]\n", program);
+    std::printf("在项目根目录运行；可选 --report-dir . 重新生成异常数据测试用例.csv 和异常数据测试记录.txt。\n");
+}
+
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    bool wantReports = false;
+    bool keepWork = false;
+    std::string reportDir;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--report-dir" && i + 1 < argc) {
+            wantReports = true;
+            reportDir = argv[++i];
+        } else if (arg == "--keep-work") {
+            keepWork = true;
+        } else if (arg == "--help" || arg == "-h") {
+            printUsage(argv[0]);
+            return 0;
+        } else {
+            printUsage(argv[0]);
+            return 2;
+        }
+    }
+#ifdef _WIN32
+    const char *exeName = "sports.exe";
+#else
+    const char *exeName = "sports";
+#endif
+    if (!pathExists(exeName) || !pathExists("Sports.cbp")
+        || !pathExists("tests") || !isDirectory("tests")) {
+        std::fprintf(stderr, "请在项目根目录先编译出 %s，再运行本测试。\n", exeName);
+        return 2;
+    }
+
+    buildCliCases();
+    buildTextCases();
+    buildFileCases();
+    buildStockCases();
+    buildSaveCases();
+    buildFuzzCases();
+
+    try {
+        resetWork();
+    } catch (const std::exception &ex) {
+        std::fprintf(stderr, "初始化失败：%s\n", ex.what());
+        return 2;
+    }
+
+    std::vector<ResultRow> rows;
+    std::vector<std::string> failureDetails;
+    int passed = 0;
+    for (std::size_t i = 0; i < cases().size(); ++i) {
+        const TestCase &item = cases()[i];
+        ResultRow row;
+        row.id = item.id;
+        row.group = item.group;
+        row.action = item.action;
+        row.expected = item.expected;
+        try {
+            row.observed = item.body();
+            row.result = "PASS";
+            ++passed;
+            std::printf("%03d PASS %s | %s\n", static_cast<int>(i + 1),
+                        item.id.c_str(), row.observed.c_str());
+        } catch (const std::exception &ex) {
+            row.observed = ex.what();
+            std::string::size_type newline = row.observed.find('\n');
+            row.result = "FAIL";
+            std::printf("%03d FAIL %s | %s\n", static_cast<int>(i + 1),
+                        item.id.c_str(), row.observed.substr(0, newline).c_str());
+            failureDetails.push_back("--- " + item.id + " ---\n" + row.observed);
+        } catch (...) {
+            row.observed = "未知异常";
+            row.result = "FAIL";
+            std::printf("%03d FAIL %s | 未知异常\n", static_cast<int>(i + 1), item.id.c_str());
+            failureDetails.push_back("--- " + item.id + " ---\n未知异常");
+        }
+        rows.push_back(row);
+    }
+    int exitCode = failureDetails.empty() ? 0 : 1;
+    std::printf("\n合计 %d 项：PASS %d，FAIL %d\n", static_cast<int>(cases().size()),
+                passed, static_cast<int>(cases().size()) - passed);
+
+    if (changeDir("../..") != 0) {
+        std::fprintf(stderr, "无法返回项目根目录，临时目录位于 %s\n", WORK.c_str());
+        return 2;
+    }
+    if (wantReports) {
+        try {
+            writeReports(reportDir, rows);
+            std::printf("已写出测试用例与记录到：%s\n", reportDir.c_str());
+        } catch (const std::exception &ex) {
+            std::fprintf(stderr, "写报告失败：%s\n", ex.what());
+            exitCode = 2;
+        }
+    }
+    if (!keepWork) removeTree(WORK);
+
+    if (!failureDetails.empty()) {
+        std::printf("\n失败详情：\n");
+        for (std::size_t i = 0; i < failureDetails.size(); ++i)
+            std::printf("%s\n", failureDetails[i].c_str());
+    }
+    return exitCode;
+}
