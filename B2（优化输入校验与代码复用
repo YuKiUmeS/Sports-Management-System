@@ -1,0 +1,439 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+typedef struct Node {
+    int id;
+    char name[64];
+    char category[32];
+    int total;
+    int out;
+    struct Node *next;
+} Node;
+
+void showAll(const Node *head)
+{
+    const Node *p = head->next;  // 跳过头结点
+    if (p == NULL) {
+        printf("暂无器材信息。\n");
+        return;
+    }
+
+    while (p != NULL) {
+        printf("%d %s %s 总数%d 已借%d 可借%d\n",
+               p->id, p->name, p->category,
+               p->total, p->out, p->total - p->out);
+        p = p->next;
+    }
+}
+
+/* ---------- 输入辅助函数 ---------- */
+
+/*
+ * 读取一行到 buf。
+ * 返回值：1 成功，0 输入结束(EOF)，-1 输入过长（已丢弃该行剩余内容）
+ */
+static int bReadLine(char *buf, size_t size)
+{
+    size_t len;
+    int ch;
+
+    if (fgets(buf, (int)size, stdin) == NULL)
+        return 0;
+
+    len = strlen(buf);
+    if (len > 0 && buf[len - 1] == '\n') {
+        buf[--len] = '\0';
+        if (len > 0 && buf[len - 1] == '\r')
+            buf[--len] = '\0';
+        return 1;
+    }
+
+    if (feof(stdin))          // 最后一行没有换行符，但输入正常结束
+        return 1;
+    if (ferror(stdin))
+        return 0;
+
+    // 缓冲区已满且还没读到换行符，说明这一行过长
+    while ((ch = getchar()) != '\n' && ch != EOF) {
+    }
+    return -1;
+}
+
+/* 去掉字符串首尾的空白字符 */
+static void bTrim(char *text)
+{
+    char *start = text;
+    size_t len;
+
+    while (*start != '\0' && isspace((unsigned char)*start))
+        start++;
+    if (start != text)
+        memmove(text, start, strlen(start) + 1);
+
+    len = strlen(text);
+    while (len > 0 && isspace((unsigned char)text[len - 1]))
+        text[--len] = '\0';
+}
+
+/* 解析整数；只接受一个合法的十进制整数，后面不能有多余字符 */
+static int bParseInt(const char *text, int *value)
+{
+    char *end = NULL;
+    long n;
+
+    errno = 0;
+    n = strtol(text, &end, 10);
+    if (end == text)
+        return 0;
+    while (*end != '\0' && isspace((unsigned char)*end))
+        end++;
+    if (*end != '\0')
+        return 0;
+    if (errno == ERANGE || n < INT_MIN || n > INT_MAX)
+        return 0;
+
+    *value = (int)n;
+    return 1;
+}
+
+/* 反复提示，直到读入一个合法整数或输入结束 */
+static int bReadInt(const char *prompt, int *value)
+{
+    char line[256];
+
+    for (;;) {
+        int r;
+        printf("%s", prompt);
+        fflush(stdout);
+        r = bReadLine(line, sizeof line);
+        if (r == 0) {
+            printf("\n");
+            return 0;
+        }
+        if (r < 0) {
+            printf("输入内容过长，请重新输入。\n");
+            continue;
+        }
+        bTrim(line);
+        if (!bParseInt(line, value)) {
+            printf("请输入有效的整数。\n");
+            continue;
+        }
+        return 1;
+    }
+}
+
+/* 读取正整数（例如器材编号），输入非法时自动重试 */
+static int bPromptPositiveInt(const char *prompt, const char *fieldName, int *value)
+{
+    for (;;) {
+        if (!bReadInt(prompt, value))
+            return 0;
+        if (*value > 0)
+            return 1;
+        printf("%s必须是正整数，请重新输入。\n", fieldName);
+    }
+}
+
+/* 读取非负整数（例如器材数量），输入非法时自动重试 */
+static int bPromptNonNegativeInt(const char *prompt, const char *fieldName, int *value)
+{
+    for (;;) {
+        if (!bReadInt(prompt, value))
+            return 0;
+        if (*value >= 0)
+            return 1;
+        printf("%s不能为负数，请重新输入。\n", fieldName);
+    }
+}
+
+/*
+ * 读取名称/类别等文本。
+ * 返回值：1 成功，0 输入结束。
+ * allowKeep 为 1 时，直接回车表示保留 value 中原有的内容。
+ */
+static int bPromptText(const char *prompt, const char *fieldName,
+                       char *value, size_t valueSize, int allowKeep)
+{
+    char line[256];
+
+    for (;;) {
+        int r;
+        printf("%s", prompt);
+        fflush(stdout);
+        r = bReadLine(line, sizeof line);
+        if (r == 0) {
+            printf("\n");
+            return 0;
+        }
+        if (r < 0) {
+            printf("输入内容过长，请重新输入。\n");
+            continue;
+        }
+
+        bTrim(line);
+        if (line[0] == '\0') {
+            if (allowKeep)
+                return 1;
+            printf("%s不能为空，请重新输入。\n", fieldName);
+            continue;
+        }
+        if (strchr(line, '|') != NULL || strchr(line, '\n') != NULL ||
+            strchr(line, '\r') != NULL) {
+            printf("%s不能包含竖线“|”或换行符，请重新输入。\n", fieldName);
+            continue;
+        }
+        if (strlen(line) >= valueSize) {
+            printf("%s过长，请重新输入。\n", fieldName);
+            continue;
+        }
+
+        strcpy(value, line);
+        return 1;
+    }
+}
+
+/* 按编号查找器材，返回结点指针；找不到返回 NULL */
+static Node *bFindById(Node *head, int id)
+{
+    Node *p = head->next;
+
+    while (p != NULL) {
+        if (p->id == id)
+            return p;
+        p = p->next;
+    }
+    return NULL;
+}
+
+/* ---------- 组员 B 负责的功能 ---------- */
+
+/* 新增器材：编号唯一且为正整数，新器材已借出数量为 0 */
+void add(Node *head)
+{
+    int id;
+    int total;
+    char name[64];
+    char category[32];
+    Node *p;
+    Node *tail;
+
+    printf("\n===== 新增器材 =====\n");
+
+    for (;;) {
+        if (!bPromptPositiveInt("请输入器材编号（正整数）：", "器材编号", &id))
+            return;
+        if (bFindById(head, id) != NULL) {
+            printf("器材编号 %d 已存在，请重新输入。\n", id);
+            continue;
+        }
+        break;
+    }
+
+    if (!bPromptText("请输入器材名称：", "器材名称", name, sizeof name, 0))
+        return;
+    if (!bPromptText("请输入器材类别：", "器材类别", category, sizeof category, 0))
+        return;
+
+    if (!bPromptNonNegativeInt("请输入器材总数量（非负整数）：",
+                               "器材总数量", &total))
+        return;
+
+    p = (Node *)malloc(sizeof(Node));
+    if (p == NULL) {
+        printf("内存分配失败，新增器材失败。\n");
+        return;
+    }
+
+    p->id = id;
+    strcpy(p->name, name);
+    strcpy(p->category, category);
+    p->total = total;
+    p->out = 0;
+    p->next = NULL;
+
+    // 放到链表尾部，保持器材的录入顺序
+    tail = head;
+    while (tail->next != NULL)
+        tail = tail->next;
+    tail->next = p;
+
+    printf("新增器材成功：编号 %d，名称 %s，类别 %s，总数 %d。\n",
+           p->id, p->name, p->category, p->total);
+}
+
+/* 删除器材：存在未归还器材时禁止删除 */
+void removeItem(Node *head)
+{
+    int id;
+    Node *prev;
+    Node *cur;
+
+    printf("\n===== 删除器材 =====\n");
+
+    if (!bPromptPositiveInt("请输入要删除的器材编号（正整数）：",
+                            "器材编号", &id))
+        return;
+
+    prev = head;
+    cur = head->next;
+    while (cur != NULL && cur->id != id) {
+        prev = cur;
+        cur = cur->next;
+    }
+
+    if (cur == NULL) {
+        printf("未找到编号为 %d 的器材。\n", id);
+        return;
+    }
+    if (cur->out > 0) {
+        printf("编号 %d 的器材尚有 %d 件未归还，不能删除。\n",
+               cur->id, cur->out);
+        return;
+    }
+
+    prev->next = cur->next;
+    printf("已删除器材：编号 %d，名称 %s。\n", cur->id, cur->name);
+    free(cur);
+}
+
+/*
+ * 修改器材：
+ * - 编号是唯一标识，不在这里修改；
+ * - 可修改名称、类别和总数量，直接回车表示保留原值；
+ * - 已借出数量由借出/归还功能维护，不能直接修改；
+ * - 修改后的总数量不能小于已借出数量。
+ */
+void edit(Node *head)
+{
+    int id;
+    int newTotal;
+    char newName[64];
+    char newCategory[32];
+    Node *target;
+    char line[256];
+
+    printf("\n===== 修改器材 =====\n");
+
+    if (!bPromptPositiveInt("请输入要修改的器材编号（正整数）：",
+                            "器材编号", &id))
+        return;
+
+    target = bFindById(head, id);
+    if (target == NULL) {
+        printf("未找到编号为 %d 的器材，无法修改。\n", id);
+        return;
+    }
+
+    printf("当前信息：编号 %d，名称 %s，类别 %s，总数 %d，已借出 %d，可借 %d。\n",
+           target->id, target->name, target->category,
+           target->total, target->out, target->total - target->out);
+    printf("说明：编号不可修改，已借出数量由借出/归还功能维护。\n");
+
+    strcpy(newName, target->name);
+    strcpy(newCategory, target->category);
+    newTotal = target->total;
+
+    if (!bPromptText("请输入新的器材名称（直接回车保留原名称）：",
+                     "器材名称", newName, sizeof newName, 1))
+        return;
+    if (!bPromptText("请输入新的器材类别（直接回车保留原类别）：",
+                     "器材类别", newCategory, sizeof newCategory, 1))
+        return;
+
+    for (;;) {
+        int candidate;
+        int r;
+
+        printf("请输入新的总数量（非负整数，直接回车保留原数量）：");
+        fflush(stdout);
+        r = bReadLine(line, sizeof line);
+        if (r == 0) {
+            printf("\n");
+            return;
+        }
+        if (r < 0) {
+            printf("输入内容过长，请重新输入。\n");
+            continue;
+        }
+
+        bTrim(line);
+        if (line[0] == '\0')
+            break;
+
+        if (!bParseInt(line, &candidate)) {
+            printf("请输入有效的整数。\n");
+            continue;
+        }
+        if (candidate < 0) {
+            printf("器材总数量不能为负数，请重新输入。\n");
+            continue;
+        }
+        if (candidate < target->out) {
+            printf("总数量不能小于已借出数量 %d，请重新输入。\n", target->out);
+            continue;
+        }
+
+        newTotal = candidate;
+        break;
+    }
+
+    strcpy(target->name, newName);
+    strcpy(target->category, newCategory);
+    target->total = newTotal;
+
+    printf("修改成功：编号 %d，名称 %s，类别 %s，总数 %d，已借出 %d，可借 %d。\n",
+           target->id, target->name, target->category,
+           target->total, target->out, target->total - target->out);
+}
+
+int main(void)
+{
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    Node head = {0};  // 头结点不存放器材，初始时 next 为空
+    char input[64], choice, extra;
+
+    while (1) {
+        printf("\n校园体育器材借还系统\n");
+        printf("1. 查看全部器材\n");
+        printf("2. 新增器材\n");
+        printf("3. 删除器材\n");
+        printf("4. 修改器材\n");
+        printf("0. 退出系统\n");
+        printf("请选择：");
+        fflush(stdout);
+
+        if (fgets(input, sizeof input, stdin) == NULL)
+            break;
+        if (sscanf(input, " %c %c", &choice, &extra) != 1) {
+            printf("请输入 0 到 4。\n");
+            continue;
+        }
+
+        if (choice == '0')
+            break;
+        else if (choice == '1')
+            showAll(&head);
+        else if (choice == '2')
+            add(&head);
+        else if (choice == '3')
+            removeItem(&head);
+        else if (choice == '4')
+            edit(&head);
+        else
+            printf("请输入 0 到 4。\n");
+    }
+
+    printf("已退出系统。\n");
+    return 0;
+}
