@@ -1,4 +1,4 @@
-/* M2 整合版：沿用 A、B 的菜单与增删改查，AI 辅助接入存储和校验。 */
+/* M3 整合版：沿用 A、B 的菜单与增删改查，AI 辅助接入存储、校验、借还、排序与预警。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,33 +79,21 @@ static int validField(const char *text, size_t cap)
 
 /*
  * 读取一行到 buf。
- * 返回值：1 成功，0 输入结束(EOF)，-1 输入过长（已丢弃该行剩余内容）
+ * 返回值：1 成功，0 输入结束(EOF)，-1 包含空字符或输入过长（已丢弃该行剩余内容）
  */
 static int bReadLine(char *buf, size_t size)
 {
-    size_t len;
-    int ch;
-
-    if (fgets(buf, (int)size, stdin) == NULL)
-        return 0;
-
-    len = strlen(buf);
-    if (len > 0 && buf[len - 1] == '\n') {
-        buf[--len] = '\0';
-        if (len > 0 && buf[len - 1] == '\r')
-            buf[--len] = '\0';
-        return 1;
+    size_t len = 0;
+    int ch, bad = 0;
+    while ((ch = getchar()) != EOF && ch != '\n') {
+        if (!ch || len + 1 >= size) bad = 1;
+        else buf[len++] = (char)ch;
     }
-
-    if (feof(stdin))          // 最后一行没有换行符，但输入正常结束
-        return 1;
-    if (ferror(stdin))
-        return 0;
-
-    // 缓冲区已满且还没读到换行符，说明这一行过长
-    while ((ch = getchar()) != '\n' && ch != EOF) {
-    }
-    return -1;
+    if (bad) return -1;
+    if (ch == EOF && !len) return 0;
+    if (len && buf[len-1] == '\r') --len;
+    buf[len] = '\0';
+    return 1;
 }
 
 /* 去掉字符串首尾的空白字符 */
@@ -160,7 +148,7 @@ static int bReadInt(const char *prompt, int *value)
             return 0;
         }
         if (r < 0) {
-            printf("输入内容过长，请重新输入。\n");
+            printf("输入过长或包含空字符，请重新输入。\n");
             continue;
         }
         bTrim(line);
@@ -220,7 +208,7 @@ static int bPromptText(const char *prompt, const char *fieldName,
             return 0;
         }
         if (r < 0) {
-            printf("输入内容过长，请重新输入。\n");
+            printf("输入过长或包含空字符，请重新输入。\n");
             continue;
         }
 
@@ -264,7 +252,7 @@ static Node *bFindById(Node *head, int id)
     return NULL;
 }
 
-/* 询问是否确认：只有输入 y 或 Y 开头才视为确认，其余输入均视为取消 */
+/* 询问是否确认：只有输入 单个 y 或 Y才视为确认，其余输入均视为取消 */
 static int bConfirm(const char *prompt)
 {
     char line[64];
@@ -280,7 +268,7 @@ static int bConfirm(const char *prompt)
     if (r < 0)
         return 0;
     bTrim(line);
-    return line[0] == 'y' || line[0] == 'Y';
+    return !strcmp(line,"y") || !strcmp(line,"Y");
 }
 
 /* ---------- 组员 B 负责的功能 ---------- */
@@ -431,7 +419,7 @@ int edit(Node *head)
             return 0;
         }
         if (r < 0) {
-            printf("输入内容过长，请重新输入。\n");
+            printf("输入过长或包含空字符，请重新输入。\n");
             continue;
         }
 
@@ -665,6 +653,85 @@ void stats(const Node *head) {
     printf("品种 %d | 总量 %lld | 已借 %lld | 可借 %lld\n",count,total,out,total-out);
 }
 
+/* M3：可借数始终从实际库存计算，避免和文件中的两项数量不一致。 */
+static int available(const Node *p)
+{
+    return p->total - p->out;
+}
+
+static int lowStock(const Node *p)
+{
+    return available(p) <= 2;
+}
+
+/* 借出和归还共用输入与检查，成功时才通知主菜单需要保存。 */
+static int transact(Node *head, int borrowing)
+{
+    int id, n;
+    if (!bPromptPositiveInt("器材编号（# 取消）：", "编号", &id))
+        return 0;
+    Node *p = bFindById(head, id);
+    if (!p) { puts("未找到器材。"); return 0; }
+    showItem(p);
+    int limit = borrowing ? available(p) : p->out;
+    if (!limit) {
+        puts(borrowing ? "库存不足，已全部借出。" : "该器材没有借出记录。");
+        return 0;
+    }
+    if (!bReadInt(borrowing ? "借出数量（# 取消）：" : "归还数量（# 取消）：", &n))
+        return 0;
+    if (n <= 0) { puts("数量必须大于 0。"); return 0; }
+    if (n > limit) {
+        printf("%s，本次最多 %d 件。\n", borrowing ? "库存不足" : "超过已借数量", limit);
+        return 0;
+    }
+    p->out += borrowing ? n : -n;
+    puts(borrowing ? "借出成功。" : "归还成功。");
+    showItem(p);
+    if (lowStock(p)) puts("低库存提醒：可借数量不超过 2 件。");
+    return 1;
+}
+
+static void alert(const Node *head)
+{
+    int count = 0;
+    for (const Node *p = head->next; p; p = p->next) {
+        if (lowStock(p)) {
+            showItem(p);
+            ++count;
+        }
+    }
+    printf("低库存（可借不超过 2 件）共 %d 种。\n", count);
+}
+
+/* 同库存按编号升序。插入时移动整个结点，保留名称与数量的对应关系。 */
+static int comesBefore(const Node *a, const Node *b)
+{
+    if (available(a) != available(b))
+        return available(a) < available(b);
+    return a->id < b->id;
+}
+
+static int sortItems(Node *head)
+{
+    Node sorted = {0};
+    int changed = 0;
+    while (head->next) {
+        Node *item = head->next;
+        head->next = item->next;
+        Node *prev = &sorted;
+        while (prev->next && comesBefore(prev->next, item))
+            prev = prev->next;
+        if (prev->next) changed = 1;
+        item->next = prev->next;
+        prev->next = item;
+    }
+    head->next = sorted.next;
+    puts("按可借数量升序，同量按编号升序：");
+    showAll(head);
+    return changed;
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -675,10 +742,11 @@ int main(void)
     int op,dirty=0;
     char path[256];
     for (;;) {
-        puts("\n校园体育器材借还系统  M2");
+        puts("\n校园体育器材借还系统  M3");
         puts("1 查看全部   2 新增      3 删除       4 修改");
         puts("5 编号查询   6 名称查询  7 加载文件   8 保存文件");
-        puts("9 库存汇总   0 退出");
+        puts("9 库存汇总  10 借出     11 归还      12 库存排序");
+        puts("13 低库存提醒       0 退出    |    首次使用选 7 加载 data/items.txt");
         if (!bReadInt("请选择：",&op)) {
             if (feof(stdin) || ferror(stdin)) break;
             continue;
@@ -705,7 +773,11 @@ int main(void)
             } else puts("操作未完成。");
             break;
         case 9: stats(&head); break;
-        default: puts("请输入 0 到 9 之间的整数。");
+        case 10: dirty |= transact(&head, 1); break;
+        case 11: dirty |= transact(&head, 0); break;
+        case 12: dirty |= sortItems(&head); break;
+        case 13: alert(&head); break;
+        default: puts("请输入 0 到 13 之间的整数。");
         }
     }
     if (dirty) puts("输入结束，仍有未保存的修改。");
